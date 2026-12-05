@@ -1,0 +1,90 @@
+name: CUDA on simulated H100
+
+# Optional, non-required check. The hosted runners have no GPU, so this builds
+# the library and the GTest suite with the CUDA backend and runs them on a
+# simulated NVIDIA H100 (https://github.com/pantheongpu/pantheonsim). The
+# simulator is functional only (no timing), so it complements real-GPU testing.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "src/**"
+      - "include/**"
+      - "test/**"
+      - "CMakeLists.txt"
+      - ".github/workflows/gpu-sim.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: CUDA 13.0, simulated H100
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+    - name: Set up the simulated GPU and CUDA toolkit
+      uses: pantheongpu/setup-pantheonsim@deff5781e8adfd83dec98dd5242dcbc96a564773 # v0.1.10
+      with:
+        gpu: nvidia/h100
+        cuda-toolkit: "13.0"
+
+    - name: Install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends ninja-build libgtest-dev python3-venv
+        python3 -m venv "$RUNNER_TEMP/venv"
+        "$RUNNER_TEMP/venv/bin/pip" install numpy torch --index-url https://download.pytorch.org/whl/cpu
+
+    # The simulator runs PTX only (90-virtual) and needs the shared CUDA runtime.
+    - name: Build
+      run: |
+        vgpu run --preload cmake -S . -B build -GNinja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DBUILD_TESTS=ON -DUSE_CUDA=ON \
+              -DCMAKE_CUDA_ARCHITECTURES=90-virtual \
+              -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared
+        vgpu run --preload cmake --build build -j3
+
+    - name: Generate fixtures
+      working-directory: test/generators
+      run: |
+        "$RUNNER_TEMP/venv/bin/python" -m gen.main
+
+    - name: Test
+      working-directory: test
+      run: |
+        set +e
+        timeout -s KILL 60m vgpu run --counters ../build/test/test_main \
+          > "$RUNNER_TEMP/test.out" 2> "$RUNNER_TEMP/test.err" &
+        pid=$!
+        tail -f "$RUNNER_TEMP/test.out" --pid=$pid &
+        wait $pid
+        rc=$?
+        sleep 1
+        echo "--- stderr (tail) ---"
+        tail -n 30 "$RUNNER_TEMP/test.err"
+        echo "test_main exit code: $rc"
+        [ $rc -eq 0 ] || { echo "test_main failed"; exit 1; }
+        if grep -q 'VirtualGPU error' "$RUNNER_TEMP/test.out" "$RUNNER_TEMP/test.err"; then
+          echo "VirtualGPU error found"; exit 1
+        fi
+        if grep -q '^\[  SKIPPED \]' "$RUNNER_TEMP/test.out"; then
+          echo "skipped tests found"; exit 1
+        fi
+        if grep -q '^\[  FAILED  \]' "$RUNNER_TEMP/test.out"; then
+          echo "failed tests found"; exit 1
+        fi
+        grep -E '^\[  PASSED  \]' "$RUNNER_TEMP/test.out" || { echo "no PASSED summary"; exit 1; }
+        launches=$(grep -c -i 'launch' "$RUNNER_TEMP/test.err" "$RUNNER_TEMP/test.out" | awk -F: '{s+=$2} END{print s}')
+        echo "launch lines: $launches"
+        [ "$launches" -gt 0 ] || { echo "no kernel launches seen, device did not run"; exit 1; }
